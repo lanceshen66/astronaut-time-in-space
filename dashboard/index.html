@@ -1,0 +1,250 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>SPACETIME · 全球航天员在轨时长看板</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='27' fill='none' stroke='%233ddbf0' stroke-width='2' opacity='.55'/%3E%3Ccircle cx='32' cy='32' r='10' fill='%23081020' stroke='%233ddbf0' stroke-width='2'/%3E%3Ccircle cx='32' cy='5' r='5' fill='%23ff9d4d'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<canvas id="starfield" aria-hidden="true"></canvas>
+<div class="grid-overlay" aria-hidden="true"></div>
+
+<div class="app">
+
+  <!-- ══════════════ HEADER ══════════════ -->
+  <header class="topbar glass">
+    <div class="brand">
+      <div class="brand-mark"><span class="orbit-dot"></span></div>
+      <div class="brand-txt">
+        <h1>SPACETIME<span class="brand-slash">/</span><span class="brand-sub">全球航天员在轨时长看板</span></h1>
+        <div class="brand-meta"><span id="hdr-count">—</span> 位航天员 · <span id="hdr-nations">—</span> 个国家 · 数据源 Supercluster ADB</div>
+      </div>
+    </div>
+    <div class="top-actions">
+      <div class="snapshot" id="snapshot-box" title="数据快照日期">
+        <span class="snap-label">数据快照</span>
+        <span class="snap-date" id="snap-date">—</span>
+        <span class="snap-dot" id="snap-dot"></span>
+      </div>
+      <button class="btn btn-ghost" id="btn-refresh" title="更新数据">
+        <span class="btn-icon">⟳</span><span id="refresh-label">更新数据</span>
+      </button>
+      <a class="btn btn-ghost" href="https://supercluster.com/astronauts" target="_blank" rel="noopener" title="打开参考站">源站 ↗</a>
+    </div>
+  </header>
+
+  <div class="layout">
+
+    <!-- ══════════════ SIDEBAR / FILTERS ══════════════ -->
+    <aside class="sidebar glass" id="sidebar">
+      <div class="side-head">
+        <div class="side-title">筛选控制台 <span class="logic-tag">组内 OR · 组间 AND</span></div>
+        <button class="icon-btn" id="btn-clear" title="清除全部筛选">清除全部</button>
+      </div>
+
+      <div class="search-wrap">
+        <span class="search-ico">⌕</span>
+        <input id="search" type="text" placeholder="搜索航天员姓名…" autocomplete="off">
+        <span class="search-kbd" id="search-count"></span>
+      </div>
+
+      <div class="active-chips" id="active-chips"></div>
+
+      <div class="filter-scroll" id="filter-groups"><!-- JS 注入 --></div>
+
+      <div class="side-foot">
+        <label class="switch-row">
+          <span>仅看人类</span>
+          <span class="switch on locked" title="口径已锁定：只统计人类"><i></i></span>
+        </label>
+        <div class="side-note">口径：累计生涯时长 · 主国籍优先 · 在轨中实时累加</div>
+      </div>
+    </aside>
+
+    <!-- ══════════════ MAIN ══════════════ -->
+    <main class="main">
+
+      <!-- KPI -->
+      <section class="kpi-row" id="kpi-row">
+        <div class="kpi glass" data-k="count">
+          <div class="kpi-label">筛选结果 · 航天员</div>
+          <div class="kpi-num" id="kpi-count">—</div>
+          <div class="kpi-sub" id="kpi-count-sub">占全部人类 —</div>
+          <div class="kpi-glow"></div>
+        </div>
+        <div class="kpi glass" data-k="days">
+          <div class="kpi-label">累计在轨 · 人天</div>
+          <div class="kpi-num" id="kpi-days">—</div>
+          <div class="kpi-sub" id="kpi-days-sub">≈ — 人年</div>
+          <div class="kpi-glow"></div>
+        </div>
+        <div class="kpi glass accent" data-k="record">
+          <div class="kpi-label">最长纪录保持者</div>
+          <div class="kpi-num small" id="kpi-record">—</div>
+          <div class="kpi-sub" id="kpi-record-sub">— 天</div>
+          <div class="kpi-glow"></div>
+        </div>
+        <div class="kpi glass" data-k="inspace">
+          <div class="kpi-label">当前在轨</div>
+          <div class="kpi-num" id="kpi-inspace">—</div>
+          <div class="kpi-sub">实时累加中 <span class="pulse"></span></div>
+          <div class="kpi-glow"></div>
+        </div>
+        <div class="kpi glass" data-k="female">
+          <div class="kpi-label">女性航天员</div>
+          <div class="kpi-num" id="kpi-female">—</div>
+          <div class="kpi-sub" id="kpi-female-sub">占比 —</div>
+          <div class="kpi-glow"></div>
+        </div>
+        <div class="kpi glass" data-k="avg">
+          <div class="kpi-label">人均在轨</div>
+          <div class="kpi-num" id="kpi-avg">—</div>
+          <div class="kpi-sub">天 / 人</div>
+          <div class="kpi-glow"></div>
+        </div>
+      </section>
+
+      <div class="result-bar">
+        <span class="result-txt" id="result-txt">正在初始化…</span>
+        <span class="result-actions">
+          <select id="sort-select" class="mini-select">
+            <option value="days">按累计时长</option>
+            <option value="eva">按 EVA 次数</option>
+            <option value="missions">按任务数</option>
+            <option value="name">按姓名</option>
+            <option value="year">按首飞年份</option>
+          </select>
+        </span>
+      </div>
+
+      <!-- ══ 组 1 · 时长核心 ══ -->
+      <section class="chart-section">
+        <div class="section-head">
+          <span class="sec-idx">01</span>
+          <h2>时长核心</h2>
+          <span class="sec-desc">累计在轨时长排行与分布</span>
+          <div class="sec-tools">
+            <div class="seg" id="rank-metric">
+              <button class="on" data-m="days">时长</button>
+              <button data-m="evaCount">EVA</button>
+              <button data-m="missionCount">任务数</button>
+            </div>
+          </div>
+        </div>
+        <div class="panel glass rank-panel">
+          <div class="panel-t">累计在轨 TOP 20 <span class="panel-hint" id="rank-unit">单位：天</span></div>
+          <div class="rank-list" id="rank-list"></div>
+        </div>
+        <div class="panel glass" style="margin-top:12px">
+          <div class="panel-t">在轨时长分布 <span class="panel-hint">按人数分箱</span></div>
+          <div class="chart short" id="c-hist"></div>
+        </div>
+      </section>
+
+      <!-- ══ 组 2 · 在轨实时 ══ -->
+      <section class="chart-section">
+        <div class="section-head">
+          <span class="sec-idx">02</span>
+          <h2>在轨实时</h2>
+          <span class="sec-desc">当前在轨人员的空间站归属 · 站别按飞船推定</span>
+          <div class="sec-tools"><span class="live-flag"><i></i><span id="station-clock">—</span></span></div>
+        </div>
+        <div class="station-grid" id="station-grid"></div>
+      </section>
+
+      <!-- ══ 组 2 · 国别与机构 ══ -->
+      <section class="chart-section">
+        <div class="section-head">
+          <span class="sec-idx">03</span>
+          <h2>国别与机构</h2>
+          <span class="sec-desc">谁把人送上天、送上去多久</span>
+          <div class="sec-tools">
+            <div class="seg" id="nation-metric">
+              <button class="on" data-m="count">人数</button>
+              <button data-m="days">累计人天</button>
+            </div>
+          </div>
+        </div>
+        <div class="chart-grid g2">
+          <div class="panel glass"><div class="panel-t">国籍 TOP 15 <span class="panel-hint" id="nation-unit">按人数 · 主国籍优先</span></div><div class="chart" id="c-nation"></div></div>
+          <div class="panel glass"><div class="panel-t">机构版图 <span class="panel-hint">面积 = 累计在轨人天</span></div><div class="chart" id="c-treemap"></div></div>
+        </div>
+        <div class="panel glass flag-panel"><div class="panel-t">国旗墙 <span class="panel-hint">方块大小 = 人数 · 亮度 = 累计人天 · 点击可筛选</span></div><div class="flag-wall" id="flag-wall"></div></div>
+      </section>
+
+      <!-- ══ 组 3 · 时间演化 ══ -->
+      <section class="chart-section">
+        <div class="section-head">
+          <span class="sec-idx">04</span>
+          <h2>时间演化</h2>
+          <span class="sec-desc">1961 → 今天的航天史节奏</span>
+        </div>
+        <div class="chart-grid g2">
+          <div class="panel glass"><div class="panel-t">首飞年份 · 累计在轨人天 <span class="panel-hint">按该年首次上天的人汇总</span></div><div class="chart" id="c-timeline"></div></div>
+          <div class="panel glass"><div class="panel-t">逐年代上天人数 <span class="panel-hint">每 10 年</span></div><div class="chart" id="c-decade"></div></div>
+        </div>
+      </section>
+
+      <!-- ══ 组 4 · 关系与构成 ══ -->
+      <section class="chart-section">
+        <div class="section-head">
+          <span class="sec-idx">05</span>
+          <h2>关系与构成</h2>
+          <span class="sec-desc">任务、性别、EVA 与在轨状态</span>
+        </div>
+        <div class="chart-grid g3">
+          <div class="panel glass"><div class="panel-t">任务数 × 累计时长 <span class="panel-hint">气泡 = 在轨天数</span></div><div class="chart" id="c-scatter"></div></div>
+          <div class="panel glass"><div class="panel-t">性别构成</div><div class="chart" id="c-gender"></div></div>
+          <div class="panel glass"><div class="panel-t">在轨状态</div><div class="chart" id="c-status"></div></div>
+        </div>
+        <div class="chart-grid g2">
+          <div class="panel glass"><div class="panel-t">EVA 太空行走 TOP 10 <span class="panel-hint">单位：小时</span></div><div class="chart" id="c-eva"></div></div>
+          <div class="panel glass"><div class="panel-t">飞船使用人次 <span class="panel-hint">一位航天员可计入多艘</span></div><div class="chart" id="c-craft"></div></div>
+        </div>
+      </section>
+
+      <!-- ══ 明细表 ══ -->
+      <section class="chart-section">
+        <div class="section-head">
+          <span class="sec-idx">06</span>
+          <h2>航天员名录</h2>
+          <span class="sec-desc" id="table-desc">—</span>
+        </div>
+        <div class="panel glass table-panel">
+          <div class="table-scroll">
+            <table id="astro-table">
+              <thead><tr>
+                <th class="th-av">头像</th><th data-s="name">姓名</th><th data-s="nation">国籍</th><th data-s="days">累计在轨</th>
+                <th data-s="missionCount">任务</th><th data-s="evaHours">EVA</th><th data-s="firstYear">首飞</th><th>状态</th>
+              </tr></thead>
+              <tbody id="astro-tbody"></tbody>
+            </table>
+          </div>
+          <div class="table-foot"><button class="btn btn-ghost" id="btn-more">加载更多</button><span id="table-more-info"></span></div>
+        </div>
+      </section>
+
+      <footer class="foot">
+        口径：累计生涯时长（在轨中按当天实时累加）· 仅统计人类 · 分组取主国籍 · 站别由飞船推定 · 中文名仅收录已核对者 · 详见 <code>CONTEXT.md</code> 与 <code>docs/adr/</code>
+        <span id="foot-gen"></span>
+      </footer>
+    </main>
+  </div>
+</div>
+
+<!-- 刷新弹层 -->
+<div class="modal" id="modal" hidden>
+  <div class="modal-card glass">
+    <div class="modal-t" id="modal-title">更新数据</div>
+    <div class="modal-body" id="modal-body"></div>
+    <div class="modal-foot"><button class="btn btn-ghost" id="modal-close">关闭</button></div>
+  </div>
+</div>
+
+<script src="vendor/echarts.min.js"></script>
+<script src="data.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

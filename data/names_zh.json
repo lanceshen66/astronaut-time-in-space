@@ -1,0 +1,46 @@
+{
+  "_note": "中国航天员中文名对照表（人工核对，仅收录能确认官方汉字写法的）。未收录者前端显示拼音并标注「中文名待补」，不要凭音译猜字。新增条目请同时核对任务批次。",
+  "_source": "中国载人航天工程办公室公布的乘组名单（神舟五号 ~ 神舟二十一号）",
+  "_pending": [
+    "Zhang Zhiyuan（神舟二十三号，未确认汉字）",
+    "Wu Yi（神舟二十四号，未确认汉字）",
+    "Lai Ka-ying（港澳载荷专家，未确认汉字）",
+    "Chun Wang / H.E. Justin Sun（商业飞行乘客，不属航天员大队）",
+    "Unknown Astronaut 01（占位记录）"
+  ],
+  "_not_taikonaut": [
+    "Chun Wang",
+    "H.E. Justin Sun",
+    "Unknown Astronaut 01"
+  ],
+  "names": {
+    "Yang Liwei": "杨利伟",
+    "Fei Junlong": "费俊龙",
+    "Nie Haisheng": "聂海胜",
+    "Zhai Zhigang": "翟志刚",
+    "Liu Boming": "刘伯明",
+    "Jing Haipeng": "景海鹏",
+    "Liu Wang": "刘旺",
+    "Liu Yang": "刘洋",
+    "Zhang Xiaoguang": "张晓光",
+    "Wang Yaping": "王亚平",
+    "Chen Dong": "陈冬",
+    "Tang Hongbo": "汤洪波",
+    "Ye Guangfu": "叶光富",
+    "Cai Xuzhe": "蔡旭哲",
+    "Deng Qingming": "邓清明",
+    "Zhang Lu": "张陆",
+    "Zhu Yangzhu": "朱杨柱",
+    "Gui Haichao": "桂海潮",
+    "Tang Shengjie": "唐胜杰",
+    "Jiang Xinlin": "江新林",
+    "Li Guangsu": "李广苏",
+    "Li Cong": "李聪",
+    "Song Lingdong": "宋令东",
+    "Wang Haoze": "王浩泽",
+    "Chen Zhongrui": "陈中瑞",
+    "Wang Jie": "王杰",
+    "Wu Fei": "武飞",
+    "Zhang Hongzhang": "张洪章"
+  }
+}

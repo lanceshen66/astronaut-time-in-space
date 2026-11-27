@@ -1,0 +1,439 @@
+# -*- coding: utf-8 -*-
+"""
+spacetime统计 —— 数据刷新与构建管道
+
+职责：
+  1. 分段并发下载 Supercluster ADB 全量数据（逐段校验字节数，规避本机静默截断）
+  2. 抓取页面内联的 nations / crafts / agencies 查找表
+  3. join 引用、清洗脏值、计算派生字段
+  4. 输出 dashboard/data.js（window.ADB = ...），供离线看板 <script> 加载
+
+用法：
+  python tools/update_data.py            # 完整刷新
+  python tools/update_data.py --build-only   # 只重建（用已有 raw 数据，不联网）
+
+也可被 serve.py 调用：from update_data import run; run()
+"""
+import json
+import os
+import re
+import sys
+import subprocess
+import datetime
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DATA = ROOT / "data"
+DASH = ROOT / "dashboard"
+RAW = DATA / "adb_raw.json"
+LOOKUPS = DATA / "lookups.json"
+META = DATA / "meta.json"
+OUT = DASH / "data.js"
+NAMES_ZH = DATA / "names_zh.json"
+AVATARS = DASH / "avatars"
+SANITY_PARAMS = "?w=200&h=200&fit=crop&auto=format"
+
+URL = "https://supercluster-iadb.s3.us-east-2.amazonaws.com/adb_mobile.json"
+PAGE = "https://supercluster.com/astronauts"
+TMP = Path(os.environ.get("TEMP", "/tmp")) / "spacetime_parts"
+SEGMENTS = 16
+WORKERS = 8
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def _curl(args, timeout=180):
+    return subprocess.run(["curl", "-sL", "--max-time", str(timeout)] + args,
+                          capture_output=True)
+
+
+# ---------------------------------------------------------------- 下载原始 ADB
+def fetch_raw():
+    head = _curl(["-I", URL], 40).stdout.decode("utf-8", "ignore")
+    m = re.search(r"content-length:\s*(\d+)", head, re.I)
+    if not m:
+        raise RuntimeError("无法获取 Content-Length，请检查网络")
+    total = int(m.group(1))
+    lm = re.search(r"last-modified:\s*(.+)", head, re.I)
+    last_modified = lm.group(1).strip() if lm else ""
+    log(f"[1/4] 源文件 {total:,} 字节，Last-Modified: {last_modified}")
+
+    TMP.mkdir(parents=True, exist_ok=True)
+    seg_size = (total + SEGMENTS - 1) // SEGMENTS
+    ranges = [(i, i * seg_size, min((i + 1) * seg_size - 1, total - 1))
+              for i in range(SEGMENTS)]
+
+    def one(args):
+        i, s, e = args
+        path = TMP / f"p{i:02d}"
+        want = e - s + 1
+        for _ in range(5):
+            if path.exists() and path.stat().st_size == want:
+                return i, True, want
+            _curl(["-r", f"{s}-{e}", URL, "-o", str(path)])
+            if path.exists() and path.stat().st_size == want:
+                return i, True, want
+        return i, False, path.stat().st_size if path.exists() else -1
+
+    ok = {}
+    with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+        futs = [ex.submit(one, a) for a in ranges]
+        for f in as_completed(futs):
+            i, good, _ = f.result()
+            ok[i] = good
+    bad = [k for k, v in ok.items() if not v]
+    if bad:
+        # 清掉失败分片，下次重下
+        for i in bad:
+            (TMP / f"p{i:02d}").unlink(missing_ok=True)
+        raise RuntimeError(f"分片下载失败: {bad}，请重跑")
+
+    buf = bytearray()
+    for i in range(SEGMENTS):
+        buf.extend((TMP / f"p{i:02d}").read_bytes())
+    if len(buf) != total:
+        raise RuntimeError(f"合并后长度 {len(buf)} != {total}")
+    raw = json.loads(buf.decode("utf-8"))
+    if not isinstance(raw, dict) or "astronauts" not in raw:
+        raise RuntimeError("JSON 结构异常")
+    DATA.mkdir(parents=True, exist_ok=True)
+    RAW.write_bytes(bytes(buf))
+    log(f"[1/4] OK  {len(raw['astronauts'])} 位航天员 / {len(raw['missions'])} 个任务")
+    return last_modified
+
+
+# ---------------------------------------------------------------- 抓取查找表
+def fetch_lookups():
+    log("[2/4] 抓取 nations / crafts / agencies 查找表")
+    pr = _curl([PAGE], 60)
+    html = pr.stdout.decode("utf-8", "ignore")
+    m = re.search(r'<script id="__NEXT_DATA__" type="application/json">(.*?)</script>',
+                  html, re.S)
+    if not m:
+        # 区分两种降级：网络不通（常见，源站走 Cloudflare） vs 页面改版
+        if LOOKUPS.exists():
+            if pr.returncode != 0:
+                log(f"     源站不可达（curl 退出码 {pr.returncode}），复用已有 lookups.json")
+            else:
+                log("     页面无内联数据（可能已改版），复用已有 lookups.json")
+            return json.loads(LOOKUPS.read_text(encoding="utf-8"))
+        raise RuntimeError("无法解析页面内联数据，且无本地查找表缓存")
+    pp = json.loads(m.group(1))["props"]["pageProps"]
+    keys = ["agencies", "nations", "crafts", "awardTypes"]
+    lk = {k: pp.get(k, []) for k in keys}
+    if not lk["nations"]:
+        raise RuntimeError("页面内联数据缺少 nations")
+    LOOKUPS.write_text(json.dumps(lk, ensure_ascii=False), encoding="utf-8")
+    log(f"     nations={len(lk['nations'])} crafts={len(lk['crafts'])} agencies={len(lk['agencies'])}")
+    return lk
+
+
+# ---------------------------------------------------------------- 构建
+def _year(v):
+    """从 richDate / 字符串里抽 4 位年份"""
+    if isinstance(v, dict):
+        v = v.get("utc") or v.get("local") or ""
+    if not isinstance(v, str):
+        return None
+    m = re.search(r"((?:19|20)\d{2})", v)
+    return int(m.group(1)) if m else None
+
+
+def _name_of(ref, table, field):
+    if not isinstance(ref, dict):
+        return None
+    return table.get(ref.get("_id"), {}).get(field)
+
+
+# 任务系列的中文译名（只翻能确定的主流系列，其余保持原名）
+SERIES_ZH = {"Apollo": "阿波罗", "Gemini": "双子星", "Mercury": "水星",
+             "Vostok": "东方号", "Voskhod": "上升号", "New Shepard": "新谢泼德",
+             "SpaceShipTwo": "太空船二号", "SpaceShipOne": "太空船一号",
+             "Starliner": "星际客机", "Orion": "猎户座", "X-15": "X-15"}
+
+# 站别推定：数据源没有 station 字段，只能按飞船归属推定
+STATION_BY_CRAFT = {"Shenzhou": "中国空间站", "Soyuz": "国际空间站", "Crew Dragon": "国际空间站"}
+STATION_ORDER = ["中国空间站", "国际空间站", "其他/未定"]
+
+
+def _mission_label(name, series, number):
+    """返回 (中文标签, 英文标签)。中英并列展示，如 ('神舟23', 'Shenzhou-23')。"""
+    nm = (name or "").strip()
+    num = str(number).strip() if number not in (None, "") else ""
+    if series == "Shenzhou":
+        zh = f"神舟{num}" if num.isdigit() else nm
+    elif series == "Soyuz":
+        tail = num or re.sub(r"^Soyuz\s*", "", nm)
+        zh = f"联盟{tail}"
+    elif series == "Commercial Crew":
+        zh = f"龙飞船{num}" if num else nm
+    elif series == "Space Shuttle":
+        m = re.match(r"(STS-[\w-]+)", nm)
+        zh = f"航天飞机{m.group(1)}" if m else nm
+    elif series in SERIES_ZH:
+        zh = f"{SERIES_ZH[series]}{num}" if num else nm
+    else:
+        zh = nm or (series or "其他任务")
+    return zh, nm
+
+
+def build(last_modified=""):
+    log("[3/4] join 引用 + 清洗 + 计算派生字段")
+    adb = json.loads(RAW.read_text(encoding="utf-8"))
+    if not LOOKUPS.exists():
+        raise RuntimeError("缺少 data/lookups.json，请先跑一次完整刷新（不带 --build-only）")
+    lk = json.loads(LOOKUPS.read_text(encoding="utf-8"))
+
+    zh_names, zh_skip = {}, set()
+    if NAMES_ZH.exists():
+        try:
+            _zh = json.loads(NAMES_ZH.read_text(encoding="utf-8"))
+            zh_names = _zh.get("names", {})
+            zh_skip = set(_zh.get("_not_taikonaut", []))
+        except Exception:
+            log("     ⚠ data/names_zh.json 解析失败，中文名降级为拼音")
+
+    NATION = {n["_id"]: (n.get("abbreviatedName") or n.get("name") or "?") for n in lk["nations"]}
+    NATION_FULL = {n["_id"]: (n.get("name") or n.get("abbreviatedName") or "?") for n in lk["nations"]}
+    CRAFT = {c["_id"]: c.get("title") for c in lk["crafts"] if c.get("title")}
+    AGENCY = {a["_id"]: a.get("name") for a in lk["agencies"] if a.get("name")}
+
+    MISSION = {m["_id"]: m for m in adb["missions"]}
+
+    # 未命中引用自检：源站新增国家/飞船而本地查找表未更新时，名字会静默变成占位名
+    miss_nation = {x.get("_id") for a in adb["astronauts"] if a.get("speciesGroup") == "human"
+                   for x in (a.get("nations") or []) if isinstance(x, dict)} - set(NATION)
+    miss_craft = {c.get("_id") for m in adb["missions"] for c in (m.get("spacecrafts") or [])
+                  if isinstance(c, dict)} - set(CRAFT)
+    if miss_nation or miss_craft:
+        log(f"     ⚠ 查找表未覆盖引用：国籍 {len(miss_nation)} 个 / 飞船 {len(miss_craft)} 个"
+            f" —— 这些名字会显示为占位，建议网络通畅时重跑完整刷新")
+
+    def mission_info(mid):
+        m = MISSION.get(mid)
+        if not m:
+            return None
+        series = m.get("seriesName") or m.get("name") or "其他任务"
+        crafts = []
+        for c in (m.get("spacecrafts") or []):
+            t = _name_of(c, {}, "title") or CRAFT.get(c.get("_id") if isinstance(c, dict) else None)
+            if t and t not in crafts:
+                crafts.append(t)
+        y = _year(m.get("launchDate")) or _year(m.get("vagueLaunchDate"))
+        # launchDate 是 {utc:...}，vagueLaunchDate 是纯日期字符串，两种都要接住
+        launch = None
+        v = m.get("launchDate")
+        if isinstance(v, dict) and v.get("utc"):
+            launch = v["utc"]
+        if not launch:
+            v = m.get("vagueLaunchDate")
+            if isinstance(v, str) and v.strip():
+                launch = v.strip()
+            elif isinstance(v, dict):
+                launch = v.get("utc") or v.get("date")
+        zh, en = _mission_label(m.get("name"), series, m.get("seriesNumber"))
+        return {"series": series, "name": m.get("name") or series,
+                "crafts": crafts, "year": y, "launch": launch, "zh": zh, "en": en}
+
+    records, nations, crafts, agencies, series_all, decades = [], set(), set(), set(), set(), set()
+    for a in adb["astronauts"]:
+        human = a.get("speciesGroup") == "human"
+        ns = [NATION.get(x.get("_id")) for x in (a.get("nations") or []) if isinstance(x, dict)]
+        ns = [x for x in ns if x]
+        primary = ns[0] if ns else "未知"
+        full = NATION_FULL.get((a.get("nations") or [{}])[0].get("_id"), primary) if a.get("nations") else primary
+        ags = [AGENCY.get(x.get("_id")) for x in (a.get("agencies") or []) if isinstance(x, dict)]
+        ags = [x for x in ags if x]
+
+        mids = [x.get("_id") for x in (a.get("missions") or []) if isinstance(x, dict)]
+        infos = [i for i in (mission_info(m) for m in mids) if i]
+        infos.sort(key=lambda i: str(i.get("launch") or i.get("year") or ""))
+        ms, cs, years = [], [], []
+        for i in infos:
+            if i["series"] not in ms:
+                ms.append(i["series"])
+            for c in i["crafts"]:
+                if c not in cs:
+                    cs.append(c)
+            if i["year"]:
+                years.append(i["year"])
+        first_year = min(years) if years else _year(a.get("lastLaunchDate"))
+
+        # 航班级序列（按发射时间升序），用于榜单标签与在轨站别推定
+        flights = [{"zh": i["zh"], "en": i["en"], "s": i["series"],
+                    "c": i["crafts"][0] if i["crafts"] else None, "l": i["launch"]}
+                   for i in infos]
+
+        mins = a.get("totalMinutesInSpace")
+        mins = mins if isinstance(mins, (int, float)) and mins > 0 else 0
+        eva_sec = a.get("totalSecondsSpacewalking") or 0
+        eva_cnt = a.get("spacewalkCount") or 0
+        if not isinstance(eva_sec, (int, float)):
+            eva_sec = 0
+        if not isinstance(eva_cnt, (int, float)):
+            eva_cnt = 0
+
+        active = a.get("lastActiveLaunchDate")
+        active_utc = active.get("utc") if isinstance(active, dict) else None
+
+        # 中文名：只认人工核对表，查不到就是 None（前端保留拼音 + 标注待补）
+        nm_clean = (a.get("name") or "").strip()
+        name_zh = zh_names.get(nm_clean)
+        name_pending = bool(name_zh is None and human and "China" in ns
+                            and nm_clean not in zh_skip
+                            and not nm_clean.lower().startswith("unknown"))
+
+        # 当前航班：发射日期与 lastActiveLaunchDate 同日的那次；否则取最近一次不晚于它的
+        cur_flight, station = None, None
+        if a.get("inSpace") and flights:
+            if active_utc:
+                same = [f for f in flights if f.get("l") and f["l"][:10] == active_utc[:10]]
+                cur_flight = same[-1] if same else None
+                if not cur_flight:
+                    before = [f for f in flights if f.get("l") and f["l"] <= active_utc]
+                    cur_flight = before[-1] if before else None
+            cur_flight = cur_flight or flights[-1]
+            station = STATION_BY_CRAFT.get(cur_flight.get("c")) or "其他/未定"
+
+        # 头像：优先本地缓存（dashboard/avatars/<id>.*），否则给 CDN 原图 + 缩放参数
+        # 源图有 jpg/png 两种，扩展名要按实际文件认，不能写死 .jpg
+        aid = a.get("_id") or ""
+        local_av = None
+        for ext in ("jpg", "png", "webp"):
+            if (AVATARS / f"{aid}.{ext}").exists():
+                local_av = f"avatars/{aid}.{ext}"
+                break
+        remote_av = ((a.get("image") or {}).get("asset") or {}).get("url") or ""
+        if remote_av:
+            sep = "&" if "?" in remote_av else "?"
+            remote_av = remote_av + SANITY_PARAMS.replace("?", sep, 1)
+
+        rec = {
+            "id": aid,
+            "name": a.get("name") or f"{a.get('firstName','')} {a.get('lastName','')}".strip(),
+            "nameZh": name_zh,
+            "namePending": name_pending,
+            "first": a.get("firstName") or "",
+            "last": a.get("lastName") or "",
+            "human": human,
+            "species": a.get("species") or "",
+            "gender": a.get("gender") or "unknown",
+            "nations": ns,
+            "nation": primary,
+            "nationFull": full,
+            "agencies": ags,
+            "missions": ms,
+            "crafts": cs,
+            "flights": flights,
+            "currentFlight": cur_flight,
+            "station": station,
+            "avatar": local_av,
+            "avatarUrl": remote_av,
+            "minutes": round(mins, 1),
+            "days": round(mins / 1440, 2),
+            "evaCount": int(eva_cnt),
+            "evaHours": round(eva_sec / 3600, 2),
+            "inSpace": bool(a.get("inSpace")),
+            "activeSince": active_utc,
+            "firstYear": first_year,
+            "lastLaunch": (a.get("lastLaunchDate") or {}).get("utc") if isinstance(a.get("lastLaunchDate"), dict) else None,
+            "birth": a.get("birthdate"),
+            "death": a.get("deathdate"),
+            "missionCount": len(infos),
+            "overallNumber": a.get("overallNumber"),
+            "bio": (a.get("overview") or a.get("bio") or ""),
+        }
+        if isinstance(rec["bio"], str) and len(rec["bio"]) > 400:
+            rec["bio"] = rec["bio"][:400] + "…"
+        records.append(rec)
+        if human:
+            nations.update(ns)
+            crafts.update(cs)
+            agencies.update(ags)
+            series_all.update(ms)
+            if first_year:
+                decades.add((first_year // 10) * 10)
+
+    # 快照日期：优先源站 Last-Modified，否则今天
+    snap = ""
+    if last_modified:
+        try:
+            import email.utils
+            snap = email.utils.parsedate_to_datetime(last_modified).date().isoformat()
+        except Exception:
+            pass
+    if not snap and META.exists():
+        try:
+            snap = json.loads(META.read_text(encoding="utf-8")).get("snapshotDate", "")
+        except Exception:
+            pass
+    if not snap:
+        snap = datetime.date.today().isoformat()
+
+    # 在轨站别汇总（供「在轨实时」面板直接消费；站别由飞船推定）
+    st_map = {}
+    for r in records:
+        if r["human"] and r["inSpace"] and r.get("station"):
+            st = st_map.setdefault(r["station"],
+                                   {"name": r["station"], "crew": [], "vehicles": [], "crafts": []})
+            st["crew"].append(r["id"])
+            cf = r.get("currentFlight") or {}
+            if cf.get("en") and cf["en"] not in st["vehicles"]:
+                st["vehicles"].append(cf["en"])
+            if cf.get("c") and cf["c"] not in st["crafts"]:
+                st["crafts"].append(cf["c"])
+    stations = [st_map[k] for k in STATION_ORDER if k in st_map]
+
+    payload = {
+        "meta": {
+            "snapshotDate": snap,
+            "generatedAt": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
+            "source": URL,
+            "rawTotal": len(records),
+            "humanTotal": sum(1 for r in records if r["human"]),
+            "missionTotal": len(adb["missions"]),
+            "humanWithAvatar": sum(1 for r in records if r["human"] and r["avatar"]),
+            "humanWithZh": sum(1 for r in records if r["human"] and r["nameZh"]),
+            "inSpaceTotal": sum(1 for r in records if r["human"] and r["inSpace"]),
+        },
+        "dimensions": {
+            "nations": sorted(nations),
+            "crafts": sorted(crafts),
+            "agencies": sorted(agencies),
+            "missions": sorted(series_all),
+            "decades": sorted(decades),
+            "genders": ["male", "female", "none", "unknown"],
+            "status": ["在轨中", "不在轨"],
+        },
+        "astronauts": records,
+        "stations": stations,
+    }
+    DASH.mkdir(parents=True, exist_ok=True)
+    OUT.write_text("window.ADB = " + json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + ";\n",
+                   encoding="utf-8")
+    META.write_text(json.dumps(payload["meta"], ensure_ascii=False, indent=2), encoding="utf-8")
+    log(f"[4/4] 输出 {OUT.name}  {OUT.stat().st_size:,} 字节")
+    log(f"      人类 {payload['meta']['humanTotal']} / 全部 {payload['meta']['rawTotal']}，"
+        f"国籍 {len(nations)}，飞船 {len(crafts)}，机构 {len(agencies)}，任务系列 {len(series_all)}")
+    return payload
+
+
+def run(force=True):
+    lm = ""
+    if force:
+        lm = fetch_raw()
+        fetch_lookups()
+    return build(lm)
+
+
+if __name__ == "__main__":
+    try:
+        run(force="--build-only" not in sys.argv)
+        log("刷新完成。")
+    except Exception as e:
+        log(f"刷新失败：{e}")
+        log("（已有 data.js 保持不变，可安全继续使用）")
+        sys.exit(1)

@@ -2,6 +2,10 @@
 data/refresh.log
 *.log
 
+# 源数据原始快照：6.4 MB 且每天都在变，入库会让 git 历史迅速膨胀。
+# 它是可再生的本地缓存，首次刷新时自动下载；只有 data.js 才是需要版本化的产物。
+data/adb_raw.json
+
 # ── Python ───────────────────────────────────
 __pycache__/
 *.py[cod]

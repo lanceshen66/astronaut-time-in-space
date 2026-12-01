@@ -235,8 +235,15 @@ def build(last_modified=""):
             elif isinstance(v, dict):
                 launch = v.get("utc") or v.get("date")
         zh, en = _mission_label(m.get("name"), series, m.get("seriesNumber"))
+        # 着陆时间：任务表里唯一权威的「这趟回来了」信号，比乘员的 inSpace 标记可靠
+        land = m.get("landDate")
+        if isinstance(land, dict):
+            land = land.get("utc")
+        elif not isinstance(land, str):
+            land = None
         return {"series": series, "name": m.get("name") or series,
-                "crafts": crafts, "year": y, "launch": launch, "zh": zh, "en": en}
+                "crafts": crafts, "year": y, "launch": launch, "land": land,
+                "zh": zh, "en": en}
 
     records, nations, crafts, agencies, series_all, decades = [], set(), set(), set(), set(), set()
     for a in adb["astronauts"]:
@@ -264,7 +271,8 @@ def build(last_modified=""):
 
         # 航班级序列（按发射时间升序），用于榜单标签与在轨站别推定
         flights = [{"zh": i["zh"], "en": i["en"], "s": i["series"],
-                    "c": i["crafts"][0] if i["crafts"] else None, "l": i["launch"]}
+                    "c": i["crafts"][0] if i["crafts"] else None, "l": i["launch"],
+                    "x": i.get("land")}
                    for i in infos]
 
         mins = a.get("totalMinutesInSpace")
@@ -297,6 +305,28 @@ def build(last_modified=""):
                     cur_flight = before[-1] if before else None
             cur_flight = cur_flight or flights[-1]
             station = STATION_BY_CRAFT.get(cur_flight.get("c")) or "其他/未定"
+
+        # 在轨状态：源站乘员标记会滞后（人已经着陆，inSpace 仍是 true）。
+        # 任务表的 landDate 才是权威信号 —— 着陆时刻已过就判不在轨，
+        # 并把这趟任务的实际驻留补进总时长（此时源站的 totalMinutesInSpace 还没算上它）。
+        # 只在 inSpace=true 时做这个降级，避免和源站已折算过的记录重复计数。
+        in_space = bool(a.get("inSpace"))
+        landed_at = None
+        if in_space and cur_flight and cur_flight.get("x"):
+            try:
+                land_dt = datetime.datetime.fromisoformat(cur_flight["x"].replace("Z", "+00:00"))
+                if land_dt <= datetime.datetime.now(datetime.timezone.utc):
+                    in_space = False
+                    landed_at = cur_flight["x"]
+                    launch_iso = cur_flight.get("l")
+                    if launch_iso:
+                        launch_dt = datetime.datetime.fromisoformat(launch_iso.replace("Z", "+00:00"))
+                        delta = (land_dt - launch_dt).total_seconds() / 60
+                        if delta > 0:
+                            mins += delta
+                    station = None
+            except (ValueError, TypeError):
+                pass
 
         # 头像：优先本地缓存（dashboard/avatars/<id>.*），否则给 CDN 原图 + 缩放参数
         # 源图有 jpg/png 两种，扩展名要按实际文件认，不能写死 .jpg
@@ -336,7 +366,8 @@ def build(last_modified=""):
             "days": round(mins / 1440, 2),
             "evaCount": int(eva_cnt),
             "evaHours": round(eva_sec / 3600, 2),
-            "inSpace": bool(a.get("inSpace")),
+            "inSpace": in_space,
+            "landedAt": landed_at,
             "activeSince": active_utc,
             "firstYear": first_year,
             "lastLaunch": (a.get("lastLaunchDate") or {}).get("utc") if isinstance(a.get("lastLaunchDate"), dict) else None,
@@ -387,6 +418,56 @@ def build(last_modified=""):
                 st["crafts"].append(cf["c"])
     stations = [st_map[k] for k in STATION_ORDER if k in st_map]
 
+    # 源数据自检：只比对「本人最近一次任务」，历史任务着陆过是正常现象。
+    # 不自洽之处写进 meta.warnings，界面上能看见，而不是悄悄按某一种口径渲染。
+    warnings = []
+    flag = {r["id"]: r for r in records}
+    latest = {}
+    for a in adb["astronauts"]:
+        cand = []
+        for x in (a.get("missions") or []):
+            m = MISSION.get(x.get("_id")) if isinstance(x, dict) else None
+            if not m:
+                continue
+            lv = m.get("launchDate")
+            lv = lv.get("utc") if isinstance(lv, dict) else None
+            if lv:
+                cand.append((lv, m))
+        if cand:
+            cand.sort(key=lambda t: t[0])
+            latest[a["_id"]] = cand[-1][1]
+
+    for r in records:
+        if r.get("landedAt"):
+            warnings.append(f"{r['name']}：{(r.get('currentFlight') or {}).get('zh') or '最近任务'} "
+                            f"已于 {r['landedAt'][:10]} 着陆，源站仍标记在轨 —— 已按着陆时间校正")
+
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    for m in adb["missions"]:
+        if m.get("landDate"):
+            continue
+        lv = m.get("launchDate")
+        lv = lv.get("utc") if isinstance(lv, dict) else None
+        if not lv:
+            continue
+        try:
+            launch_dt = datetime.datetime.fromisoformat(lv.replace("Z", "+00:00"))
+        except ValueError:
+            continue
+        if (now_dt - launch_dt) > datetime.timedelta(days=60):
+            continue
+        crew = [x.get("_id") for x in (m.get("astronauts") or []) if isinstance(x, dict)]
+        cur = [c for c in crew if latest.get(c) is m]
+        down = [flag[c]["name"] for c in cur if c in flag and not flag[c]["inSpace"]]
+        if down:
+            warnings.append(f"{m.get('name')} 尚未着陆（{lv[:10]} 发射），但 {'、'.join(down)} "
+                            f"标为不在轨 —— 未做推断，需源站修正")
+
+    if warnings:
+        log(f"     ⚠ 源数据自检发现 {len(warnings)} 处不一致：")
+        for w in warnings:
+            log(f"       - {w}")
+
     payload = {
         "meta": {
             "snapshotDate": snap,
@@ -398,6 +479,8 @@ def build(last_modified=""):
             "humanWithAvatar": sum(1 for r in records if r["human"] and r["avatar"]),
             "humanWithZh": sum(1 for r in records if r["human"] and r["nameZh"]),
             "inSpaceTotal": sum(1 for r in records if r["human"] and r["inSpace"]),
+            "landedCorrected": sum(1 for r in records if r["human"] and r.get("landedAt")),
+            "warnings": warnings,
         },
         "dimensions": {
             "nations": sorted(nations),

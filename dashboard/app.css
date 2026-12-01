@@ -61,6 +61,10 @@ body{font-size:14px;line-height:1.5;overflow-x:hidden}
 .snap-date{color:var(--txt);font-weight:600}
 .snap-dot{width:7px;height:7px;border-radius:50%;background:var(--green);box-shadow:0 0 8px var(--green)}
 .snap-dot.stale{background:var(--orange);box-shadow:0 0 8px var(--orange)}
+/* 源数据自检有告警：整块加琥珀描边 + 角标，避免「数据看着正常其实源站有矛盾」 */
+.snapshot.has-warn{border-color:rgba(255,157,77,.45);background:rgba(255,157,77,.07)}
+.snapshot.has-warn .snap-label::after{content:" ⚠";color:var(--orange)}
+.snapshot.has-warn:hover{border-color:rgba(255,157,77,.8)}
 .btn{cursor:pointer;font-family:var(--sans);font-size:12.5px;padding:8px 14px;border-radius:8px;
   border:1px solid var(--line-strong);background:rgba(61,219,240,.07);color:var(--txt);
   transition:.18s;white-space:nowrap;text-decoration:none;display:inline-flex;align-items:center;gap:7px}

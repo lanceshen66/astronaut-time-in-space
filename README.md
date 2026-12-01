@@ -55,12 +55,23 @@ python tools/serve.py          # → http://localhost:8765
 
 ```bash
 python tools/update_data.py              # 完整刷新：下载 + 重建
-python tools/update_data.py --build-only # 只重建（用已有 data/adb_raw.json，不联网）
+python tools/update_data.py --build-only # 只重建（复用本地 data/adb_raw.json，不联网）
 ```
 
 Windows 上也可以直接双击 `update_data.bat`。
 
-**每日自动刷新（可选，仅 Windows）**
+> `data/adb_raw.json` 是可再生的本地缓存，不入库（6.4 MB 且天天变，会让 git 历史膨胀）。
+> 首次拿到仓库时它不存在，跑一次完整刷新即可；`--build-only` 要先有这份缓存。
+
+**自动刷新：不用管，GitHub 每天帮你跑**
+
+仓库自带 [`.github/workflows/refresh.yml`](.github/workflows/refresh.yml)，每天北京时间 09:00 抓一次源数据。
+只有数据真的变了（返航、新任务、新乘组）才会产生提交，Pages 随之重建，在线演示自动更新。
+也可以在 Actions 页面手动点 `Run workflow` 立刻刷一次。
+
+> 注意：GitHub 会在仓库连续 60 天没有任何提交后自动暂停定时任务。真暂停了会发邮件，去 Actions 里点一下 Enable 即可恢复。
+
+**本地每日刷新（可选，仅 Windows）**
 
 ```bat
 install_daily_task.bat     :: 注册每天 09:00 的计划任务，日志写 data\refresh.log
@@ -76,7 +87,7 @@ uninstall_daily_task.bat   :: 卸载
 - **统计单位是人，不是任务。** 「累计生涯时长」= 该航天员全部任务在轨时长之和；跨多国籍、多任务只计一次，各国之和等于总人数。
 - **在轨者按当天实时累加。** `inSpace == true` 的人，时长从末次发射时刻算到今天，明天打开会更长——所以顶部「累计人天」每天都会变，这不是 bug。
 - **只统计人类。** 源数据 1139 条记录里有 341 条是狗、鼠、果蝇、机器人等，默认全部排除，只留 `speciesGroup == "human"` 的 798 条。
-- **在轨状态是二态。** 只有「在轨中 / 不在轨」，直接取自 `inSpace`，不推断现役/退役/已逝世。
+- **在轨状态以任务着陆时间为准。** 源站乘员的 `inSpace` 标记会滞后（人已着陆仍标在轨），所以判据是任务表的 `landDate`：着陆时刻已过即判不在轨，并把这段驻留补进总时长。源站两处数据对不上时，快照角标会出现 ⚠，点开可看具体条目。见 [ADR-0007](docs/adr/0007-in-space-status-source.md)。
 - **筛选是「组内 OR、组间 AND」。** 国籍里勾美国+俄罗斯 = 美或俄；再勾飞船 = 且。
 - **国籍多值。** 38 人有双重国籍：筛选时任一国籍命中即可，分组统计取第一国籍 `primaryNation`，避免重复计数。
 - **站别是推定值。** 源数据没有空间站字段，只能按当前乘次的飞船推：神舟 → 中国空间站；联盟 / 龙飞船 → 国际空间站；其余归「其他/未定」。见 [ADR-0005](docs/adr/0005-station-inference.md)。
@@ -96,7 +107,7 @@ uninstall_daily_task.bat   :: 卸载
 │   ├── flags/              # 53 面 SVG 国旗
 │   └── vendor/echarts.min.js
 ├── data/
-│   ├── adb_raw.json        # 源数据快照（6.4 MB，可被 --build-only 复用）
+│   ├── adb_raw.json        # 源数据缓存（6.4 MB，不入库，首刷自动下载）
 │   ├── lookups.json        # 国籍/飞船/机构 的 id → 名称映射
 │   ├── names_zh.json       # 人工核对的中国航天员中文名
 │   └── meta.json           # 本次快照的元信息（人数、任务数、生成时间）
@@ -118,7 +129,7 @@ uninstall_daily_task.bat   :: 卸载
 
 - **数据源不是公开 API。** 用的是参考站前端加载的静态文件 `adb_mobile.json`，未文档化、字段可能变动。管道对下载长度和 JSON 结构做了校验，源站改结构时会报错并保留旧快照，不会写出半成品。
 - **头像来自第三方 CDN。** 原图托管在 Sanity，本机命令行直连会被重置，仓库里的头像是用无头 Chrome 批量取回落盘的。CDN 不可达时回退到「姓名首字 + 国籍色」的合成头像，不影响其余界面。见 [ADR-0006](docs/adr/0006-avatar-fallback.md)。
-- **`--build-only` 需要 `data/adb_raw.json`。** 仓库自带一份，所以离线可重建；如果删除它，就必须联网刷新。
+- **`--build-only` 需要 `data/adb_raw.json`。** 它是本地缓存、不入库，克隆后先跑一次完整刷新才会生成。
 - **在线演示是只读的。** GitHub Pages 没有后端，页面会明确提示当前为快照模式。
 
 ## 数据来源与版权

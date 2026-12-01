@@ -1,0 +1,61 @@
+name: 每日刷新数据快照
+
+# 之前只看板不更新的根因：本地没有定时任务，线上又是静态快照，两边都不会自己动。
+# 这个 workflow 让 GitHub 每天抓一次源数据，只有数据真的变了才提交，
+# 提交后 Pages 自动重建，在线演示就跟着更新。
+
+on:
+  schedule:
+    - cron: "0 1 * * *"   # 01:00 UTC = 北京时间 09:00
+  workflow_dispatch:       # 也可以在 Actions 页面手动点一次
+
+permissions:
+  contents: write
+
+concurrency:
+  group: refresh-snapshot
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 下载并重建快照
+        run: python tools/update_data.py
+
+      - name: 判断数据是否真的变了
+        id: diff
+        run: |
+          python - <<'PY'
+          import json, os, pathlib, subprocess
+
+          def load(text):
+              body = text.split("=", 1)[1].strip().rstrip(";")
+              d = json.loads(body)
+              # generatedAt 每次都变，不算数据变化，否则天天都会产生一个提交
+              d.get("meta", {}).pop("generatedAt", None)
+              return json.dumps(d, sort_keys=True, ensure_ascii=False)
+
+          new = load(pathlib.Path("dashboard/data.js").read_text(encoding="utf-8"))
+          old = subprocess.run(["git", "show", "HEAD:dashboard/data.js"],
+                               capture_output=True, text=True).stdout
+          changed = (not old.strip()) or load(old) != new
+          print("数据有变化" if changed else "数据无变化，跳过提交")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"changed={'true' if changed else 'false'}\n")
+          PY
+
+      - name: 提交并推送
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          git config user.name  "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dashboard/data.js data/meta.json data/lookups.json
+          git commit -m "data: 快照 $(date -u +%Y-%m-%d)"
+          git push

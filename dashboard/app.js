@@ -652,6 +652,19 @@
     const box=document.getElementById('snapshot-box');
     box.title=stale?`数据已 ${Math.floor(days)} 天未刷新，建议运行 tools/update_data.bat`:`数据快照日期 ${m.snapshotDate}（新鲜）`;
     if (stale) box.querySelector('.snap-date').style.color='var(--orange)';
+    // 源数据自检：任务着陆状态与乘员标记对不上的地方，点开可看
+    const warns=m.warnings||[];
+    if (warns.length){
+      box.classList.add('has-warn');
+      box.style.cursor='pointer';
+      box.title+=`\n\n⚠ 源数据自检 ${warns.length} 处不一致（点击查看）`;
+      box.onclick=()=>showModal('源数据自检提示',
+        `<span class="warn">源站的乘员标记与任务记录对不上，以下都已如实标注：</span><br><br>`+
+        `<ul style="margin:0;padding-left:18px;line-height:1.9">`+
+        warns.map(w=>`<li>${esc(w)}</li>`).join('')+
+        `</ul><br>看板只对着陆时间做「已着陆就判不在轨」这一种校正，其余不做推断——`+
+        `源站数据修正后，下次刷新中国自动消失。`,true);
+    }
   }
 
   /* ---------------- 刷新按钮 ---------------- */

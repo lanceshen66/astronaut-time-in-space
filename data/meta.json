@@ -1,11 +1,16 @@
 {
-  "snapshotDate": "2026-11-27",
-  "generatedAt": "2026-11-27T19:22:19+08:00",
+  "snapshotDate": "2026-12-01",
+  "generatedAt": "2026-12-01T18:21:46+08:00",
   "source": "https://supercluster-iadb.s3.us-east-2.amazonaws.com/adb_mobile.json",
   "rawTotal": 1139,
   "humanTotal": 798,
   "missionTotal": 549,
   "humanWithAvatar": 798,
   "humanWithZh": 28,
-  "inSpaceTotal": 13
+  "inSpaceTotal": 9,
+  "landedCorrected": 1,
+  "warnings": [
+    "Zhu Yangzhu：神舟23 已于 2026-11-29 着陆，源站仍标记在轨 —— 已按着陆时间校正",
+    "Shenzhou-24 尚未着陆（2026-11-25 发射），但 Muhammad Zeeshan Ali 标为不在轨 —— 未做推断，需源站修正"
+  ]
 }

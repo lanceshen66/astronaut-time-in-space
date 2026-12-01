@@ -242,15 +242,20 @@ def build(last_modified=""):
             elif isinstance(v, dict):
                 launch = v.get("utc") or v.get("date")
         zh, en = _mission_label(m.get("name"), series, m.get("seriesNumber"))
-        # 着陆时间：任务表里唯一权威的「这趟回来了」信号，比乘员的 inSpace 标记可靠
-        land = m.get("landDate")
-        if isinstance(land, dict):
-            land = land.get("utc")
-        elif not isinstance(land, str):
+        # 着陆时间：任务表里唯一权威的「这趟回来了」信号，比乘员的 inSpace 标记可靠。
+        # 注意源站会边编辑边发布，landDate 可能是只有 offset/timezone 没有 utc 的半成品，
+        # 这种情况按「未着陆」处理并记入自检，不能当成已返回。
+        land_raw = m.get("landDate")
+        if isinstance(land_raw, dict):
+            land = land_raw.get("utc")
+        elif isinstance(land_raw, str):
+            land = land_raw
+        else:
             land = None
+        land_partial = bool(land_raw) and not land
         return {"series": series, "name": m.get("name") or series,
                 "crafts": crafts, "year": y, "launch": launch, "land": land,
-                "zh": zh, "en": en}
+                "land_partial": land_partial, "zh": zh, "en": en}
 
     records, nations, crafts, agencies, series_all, decades = [], set(), set(), set(), set(), set()
     for a in adb["astronauts"]:
@@ -446,6 +451,12 @@ def build(last_modified=""):
         if r.get("landedAt"):
             warnings.append(f"{r['name']}：{(r.get('currentFlight') or {}).get('zh') or '最近任务'} "
                             f"已于 {r['landedAt'][:10]} 着陆，源站仍标记在轨 —— 已按着陆时间校正")
+
+    for m in adb["missions"]:
+        ld = m.get("landDate")
+        if ld and not (ld.get("utc") if isinstance(ld, dict) else ld):
+            warnings.append(f"{m.get('name')} 的 landDate 只有时区没有时刻（源站疑似正在编辑），"
+                            f"按未着陆处理")
 
     now_dt = datetime.datetime.now(datetime.timezone.utc)
     for m in adb["missions"]:

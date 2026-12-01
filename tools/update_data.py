@@ -203,6 +203,13 @@ def build(last_modified=""):
 
     MISSION = {m["_id"]: m for m in adb["missions"]}
 
+    # 头像文件名索引：小写 stem → 实际文件名（跨平台大小写差异见下方注释）
+    avatar_index = {}
+    if AVATARS.exists():
+        for p in AVATARS.iterdir():
+            if p.is_file() and p.suffix.lower() in (".jpg", ".jpeg", ".png", ".webp"):
+                avatar_index.setdefault(p.stem.lower(), p.name)
+
     # 未命中引用自检：源站新增国家/飞船而本地查找表未更新时，名字会静默变成占位名
     miss_nation = {x.get("_id") for a in adb["astronauts"] if a.get("speciesGroup") == "human"
                    for x in (a.get("nations") or []) if isinstance(x, dict)} - set(NATION)
@@ -329,13 +336,11 @@ def build(last_modified=""):
                 pass
 
         # 头像：优先本地缓存（dashboard/avatars/<id>.*），否则给 CDN 原图 + 缩放参数
-        # 源图有 jpg/png 两种，扩展名要按实际文件认，不能写死 .jpg
+        # 源图的文件名大小写和 id 不一定一致（561 张含大写），而 Linux 文件系统区分大小写，
+        # 所以必须建一次小写索引来查；否则本地 Windows 全命中、CI 里会静默少 7 张。
         aid = a.get("_id") or ""
-        local_av = None
-        for ext in ("jpg", "png", "webp"):
-            if (AVATARS / f"{aid}.{ext}").exists():
-                local_av = f"avatars/{aid}.{ext}"
-                break
+        fname = avatar_index.get(aid.lower()) if aid else None
+        local_av = f"avatars/{fname}" if fname else None
         remote_av = ((a.get("image") or {}).get("asset") or {}).get("url") or ""
         if remote_av:
             sep = "&" if "?" in remote_av else "?"

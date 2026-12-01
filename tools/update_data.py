@@ -203,6 +203,68 @@ def build(last_modified=""):
 
     MISSION = {m["_id"]: m for m in adb["missions"]}
 
+    # ── 逐人在轨事件流 ────────────────────────────────────────────
+    # 在轨不是「任务是否着陆」的整组属性：乘组会分乘不同飞船返回。
+    # 实例：神舟23 上去 3 人（朱杨柱/张智远/黎家盈），返回名单只有 2 人 + 1 名
+    # 换乘返回的泽尚，朱杨柱留在站上等下一班 —— 按任务整组判会把他误判为已着陆。
+    # 所以按「人」建事件：发射取任务 astronauts，返回优先取 landingCrew；
+    # landingCrew 为空时才视为全体乘员随船返回。最后一条事件是发射 = 在轨。
+    def _iso(v):
+        if isinstance(v, dict):
+            return v.get("utc") or v.get("date")
+        return v if isinstance(v, str) and v.strip() else None
+
+    def _dt(v):
+        s = _iso(v)
+        if not s:
+            return None
+        try:
+            d = datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        return d if d.tzinfo else d.replace(tzinfo=datetime.timezone.utc)
+
+    LAUNCH_CREW, RETURN_EVENT = {}, {}
+    for _m in adb["missions"]:
+        _mid = _m["_id"]
+        _crew = {x["_id"] for x in (_m.get("astronauts") or []) if isinstance(x, dict)}
+        LAUNCH_CREW[_mid] = _crew
+        _ld = _iso(_m.get("landDate"))
+        if not _ld:
+            continue
+        _landed = {x["_id"] for x in (_m.get("landingCrew") or []) if isinstance(x, dict)} or _crew
+        for _aid in _landed:
+            RETURN_EVENT.setdefault(_aid, []).append(_ld)
+    for _v in RETURN_EVENT.values():
+        _v.sort()
+    NOW_PREFIX = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+
+    # 「留守在轨」名单：任务已着陆、返回名单非空、但名单里没有他。
+    # 这说明他是换乘别的飞船返回、或者留在站上等下一班（神舟23 的朱杨柱就是后者）。
+    # 只在返回名单确实包含该任务发射乘员时才认，避免源站填了半截名单造成误判。
+    STAYED_UP = {}
+    _now = datetime.datetime.now(datetime.timezone.utc)
+    for _m in adb["missions"]:
+        _ld = _iso(_m.get("landDate"))
+        _lv = _iso(_m.get("launchDate"))
+        if not _ld or not _lv:
+            continue
+        _dtl = _dt(_ld)
+        _dtv = _dt(_lv)
+        if not _dtl or not _dtv or _dtl > _now:
+            continue
+        if (_now - _dtv) > datetime.timedelta(days=500):
+            continue
+        _crew = {x["_id"] for x in (_m.get("astronauts") or []) if isinstance(x, dict)}
+        _back = {x["_id"] for x in (_m.get("landingCrew") or []) if isinstance(x, dict)}
+        if not _back or not (_back & _crew):
+            continue
+        for _aid in _crew - _back:
+            # 他若在这之后另有返回记录，说明已经下来了，不算留守
+            if any(r > _ld for r in RETURN_EVENT.get(_aid, ())):
+                continue
+            STAYED_UP[_aid] = (_ld, _m["_id"])
+
     # 头像文件名索引：小写 stem → 实际文件名（跨平台大小写差异见下方注释）
     avatar_index = {}
     if AVATARS.exists():
@@ -267,9 +329,17 @@ def build(last_modified=""):
         ags = [AGENCY.get(x.get("_id")) for x in (a.get("agencies") or []) if isinstance(x, dict)]
         ags = [x for x in ags if x]
 
+        aid = a.get("_id") or ""
         mids = [x.get("_id") for x in (a.get("missions") or []) if isinstance(x, dict)]
-        infos = [i for i in (mission_info(m) for m in mids) if i]
-        infos.sort(key=lambda i: str(i.get("launch") or i.get("year") or ""))
+        # 只把「本人是发射乘员」的任务算作航班。仅出现在 landingCrew 里的任务
+        # （换乘别人的飞船返回）不是他的一次飞行，不能拿来推定在轨。
+        launch_mids = [mid for mid in mids if aid in LAUNCH_CREW.get(mid, ())]
+        if not launch_mids:
+            launch_mids = mids  # 兜底：源站未填 astronauts 时退回 missions
+        pairs = [(mid, mission_info(mid)) for mid in launch_mids]
+        pairs = [(mid, i) for mid, i in pairs if i]
+        pairs.sort(key=lambda t: str(t[1].get("launch") or t[1].get("year") or ""))
+        infos = [i for _, i in pairs]
         ms, cs, years = [], [], []
         for i in infos:
             if i["series"] not in ms:
@@ -281,11 +351,17 @@ def build(last_modified=""):
                 years.append(i["year"])
         first_year = min(years) if years else _year(a.get("lastLaunchDate"))
 
-        # 航班级序列（按发射时间升序），用于榜单标签与在轨站别推定
+        # 航班级序列（按发射时间升序），用于榜单标签与在轨站别推定。
+        # x = 本人从这一班返回的时刻（不是任务的着陆时刻）。
         flights = [{"zh": i["zh"], "en": i["en"], "s": i["series"],
                     "c": i["crafts"][0] if i["crafts"] else None, "l": i["launch"],
-                    "x": i.get("land")}
-                   for i in infos]
+                    "x": None}
+                   for _, i in pairs]
+        flight_by_mid = {mid: f for (mid, _), f in zip(pairs, flights)}
+        for rd in RETURN_EVENT.get(aid, ()):
+            cand = [f for f in flights if f.get("l") and f["l"] <= rd]
+            if cand:
+                cand[-1]["x"] = rd
 
         mins = a.get("totalMinutesInSpace")
         mins = mins if isinstance(mins, (int, float)) and mins > 0 else 0
@@ -296,9 +372,6 @@ def build(last_modified=""):
         if not isinstance(eva_cnt, (int, float)):
             eva_cnt = 0
 
-        active = a.get("lastActiveLaunchDate")
-        active_utc = active.get("utc") if isinstance(active, dict) else None
-
         # 中文名：只认人工核对表，查不到就是 None（前端保留拼音 + 标注待补）
         nm_clean = (a.get("name") or "").strip()
         name_zh = zh_names.get(nm_clean)
@@ -306,44 +379,45 @@ def build(last_modified=""):
                             and nm_clean not in zh_skip
                             and not nm_clean.lower().startswith("unknown"))
 
-        # 当前航班：发射日期与 lastActiveLaunchDate 同日的那次；否则取最近一次不晚于它的
-        cur_flight, station = None, None
-        if a.get("inSpace") and flights:
-            if active_utc:
-                same = [f for f in flights if f.get("l") and f["l"][:10] == active_utc[:10]]
-                cur_flight = same[-1] if same else None
-                if not cur_flight:
-                    before = [f for f in flights if f.get("l") and f["l"] <= active_utc]
-                    cur_flight = before[-1] if before else None
-            cur_flight = cur_flight or flights[-1]
-            station = STATION_BY_CRAFT.get(cur_flight.get("c")) or "其他/未定"
-
-        # 在轨状态：源站乘员标记会滞后（人已经着陆，inSpace 仍是 true）。
-        # 任务表的 landDate 才是权威信号 —— 着陆时刻已过就判不在轨，
-        # 并把这趟任务的实际驻留补进总时长（此时源站的 totalMinutesInSpace 还没算上它）。
-        # 只在 inSpace=true 时做这个降级，避免和源站已折算过的记录重复计数。
+        # ── 在轨判定 ────────────────────────────────────────────────
+        # 基线用源站 inSpace：历史任务大多只有年份或没有精确着陆时刻，全量按事件流
+        # 反推会把数百人误判成在轨。只对两类「可证伪」的情况做校正：
+        #   A. 标在轨，但本人已有明确返回记录、且晚于本次发射 → 已返回
+        #   B. 标不在轨，但所在任务已着陆、返回名单非空且明确没有他 → 留守在轨
+        # B 就是神舟23：上去 3 人、回来 2 人（外加 1 名换乘），朱杨柱留在站上。
         in_space = bool(a.get("inSpace"))
-        landed_at = None
-        if in_space and cur_flight and cur_flight.get("x"):
-            try:
-                land_dt = datetime.datetime.fromisoformat(cur_flight["x"].replace("Z", "+00:00"))
-                if land_dt <= datetime.datetime.now(datetime.timezone.utc):
-                    in_space = False
-                    landed_at = cur_flight["x"]
-                    launch_iso = cur_flight.get("l")
-                    if launch_iso:
-                        launch_dt = datetime.datetime.fromisoformat(launch_iso.replace("Z", "+00:00"))
-                        delta = (land_dt - launch_dt).total_seconds() / 60
-                        if delta > 0:
-                            mins += delta
-                    station = None
-            except (ValueError, TypeError):
-                pass
+        landed_at, cur_flight, station, active_utc = None, None, None, None
+        last = flights[-1] if flights else None
+
+        if in_space:
+            recent = last
+            if recent:
+                cur_flight = recent
+                active_utc = recent.get("l")
+                station = STATION_BY_CRAFT.get(recent.get("c")) or "其他/未定"
+            act = a.get("lastActiveLaunchDate")
+            act_utc = act.get("utc") if isinstance(act, dict) else None
+            if act_utc and flights:
+                same = [f for f in flights if f.get("l") and f["l"][:10] == act_utc[:10]]
+                cur_flight = same[-1] if same else cur_flight
+                if cur_flight:
+                    active_utc = cur_flight.get("l")
+                    station = STATION_BY_CRAFT.get(cur_flight.get("c")) or "其他/未定"
+            back = RETURN_EVENT.get(aid, ())
+            if back and active_utc and back[-1] >= active_utc:
+                in_space, landed_at = False, back[-1]
+                cur_flight, station = None, None
+        elif aid in STAYED_UP:
+            ld, mid = STAYED_UP[aid]
+            f = flight_by_mid.get(mid)
+            if f and f.get("l") and f["l"][:19] <= NOW_PREFIX:
+                in_space, cur_flight = True, f
+                active_utc = f["l"]
+                station = STATION_BY_CRAFT.get(f.get("c")) or "其他/未定"
 
         # 头像：优先本地缓存（dashboard/avatars/<id>.*），否则给 CDN 原图 + 缩放参数
         # 源图的文件名大小写和 id 不一定一致（561 张含大写），而 Linux 文件系统区分大小写，
         # 所以必须建一次小写索引来查；否则本地 Windows 全命中、CI 里会静默少 7 张。
-        aid = a.get("_id") or ""
         fname = avatar_index.get(aid.lower()) if aid else None
         local_av = f"avatars/{fname}" if fname else None
         remote_av = ((a.get("image") or {}).get("asset") or {}).get("url") or ""
@@ -428,29 +502,10 @@ def build(last_modified=""):
                 st["crafts"].append(cf["c"])
     stations = [st_map[k] for k in STATION_ORDER if k in st_map]
 
-    # 源数据自检：只比对「本人最近一次任务」，历史任务着陆过是正常现象。
-    # 不自洽之处写进 meta.warnings，界面上能看见，而不是悄悄按某一种口径渲染。
-    warnings = []
+    # 源数据自检：在轨状态是「逐人事件流」推出来的，与源站 inSpace 标记互为交叉验证。
+    # 不自洽之处写进 meta.warnings，界面角标上能看见，而不是悄悄按某一种口径渲染。
+    warnings, swaps = [], []
     flag = {r["id"]: r for r in records}
-    latest = {}
-    for a in adb["astronauts"]:
-        cand = []
-        for x in (a.get("missions") or []):
-            m = MISSION.get(x.get("_id")) if isinstance(x, dict) else None
-            if not m:
-                continue
-            lv = m.get("launchDate")
-            lv = lv.get("utc") if isinstance(lv, dict) else None
-            if lv:
-                cand.append((lv, m))
-        if cand:
-            cand.sort(key=lambda t: t[0])
-            latest[a["_id"]] = cand[-1][1]
-
-    for r in records:
-        if r.get("landedAt"):
-            warnings.append(f"{r['name']}：{(r.get('currentFlight') or {}).get('zh') or '最近任务'} "
-                            f"已于 {r['landedAt'][:10]} 着陆，源站仍标记在轨 —— 已按着陆时间校正")
 
     for m in adb["missions"]:
         ld = m.get("landDate")
@@ -458,27 +513,57 @@ def build(last_modified=""):
             warnings.append(f"{m.get('name')} 的 landDate 只有时区没有时刻（源站疑似正在编辑），"
                             f"按未着陆处理")
 
-    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    # 换乘返回（上去一班、回来另一班）不是错误，但值得在构建日志里显式说明
     for m in adb["missions"]:
-        if m.get("landDate"):
-            continue
-        lv = m.get("launchDate")
-        lv = lv.get("utc") if isinstance(lv, dict) else None
-        if not lv:
-            continue
-        try:
-            launch_dt = datetime.datetime.fromisoformat(lv.replace("Z", "+00:00"))
-        except ValueError:
-            continue
-        if (now_dt - launch_dt) > datetime.timedelta(days=60):
-            continue
-        crew = [x.get("_id") for x in (m.get("astronauts") or []) if isinstance(x, dict)]
-        cur = [c for c in crew if latest.get(c) is m]
-        down = [flag[c]["name"] for c in cur if c in flag and not flag[c]["inSpace"]]
-        if down:
-            warnings.append(f"{m.get('name')} 尚未着陆（{lv[:10]} 发射），但 {'、'.join(down)} "
-                            f"标为不在轨 —— 未做推断，需源站修正")
+        crew = {x["_id"] for x in (m.get("astronauts") or []) if isinstance(x, dict)}
+        back = {x["_id"] for x in (m.get("landingCrew") or []) if isinstance(x, dict)}
+        for aid in sorted(back - crew):
+            if aid in flag:
+                swaps.append(f"{flag[aid]['name']} 乘 {m.get('name')} 返回（非该任务发射乘员）")
 
+    # 源站标记 vs 派生结果
+    src_in = {a["_id"]: bool(a.get("inSpace")) for a in adb["astronauts"]}
+    for r in records:
+        if not r["human"]:
+            continue
+        src = src_in.get(r["id"])
+        if src is None or src == r["inSpace"]:
+            continue
+        if src and not r["inSpace"]:
+            warnings.append(f"{r['name']}：源站标在轨，但其最后一班已有本人返回记录"
+                            f"（{r['landedAt'][:10] if r.get('landedAt') else '未知日期'}）—— 按已返回处理")
+        else:
+            warnings.append(f"{r['name']}：源站标不在轨，但最后一班"
+                            f"（{(r.get('currentFlight') or {}).get('zh') or '未知任务'}）没有本人返回记录"
+                            f"—— 按在轨处理")
+
+    # 长时间没有着陆记录的在轨判定，属于源站数据缺口，不能默默当在轨
+    now_dt = datetime.datetime.now(datetime.timezone.utc)
+    for r in records:
+        if not r["human"] or not r["inSpace"] or not r.get("activeSince"):
+            continue
+        since = _dt(r["activeSince"])
+        if not since:
+            continue
+        if (now_dt - since) > datetime.timedelta(days=400):
+            warnings.append(f"{r['name']} 的在轨起点是 {r['activeSince'][:10]}（超过 400 天），"
+                            f"源站缺着陆记录 —— 建议人工核对")
+
+    # 整组都已返回、任务却仍标记「未着陆」，会让人以为还有人在天上
+    for m in adb["missions"]:
+        crew = {x["_id"] for x in (m.get("astronauts") or []) if isinstance(x, dict)}
+        if not crew or _iso(m.get("landDate")):
+            continue
+        lv = _iso(m.get("launchDate"))
+        if not lv or lv[:19] > NOW_PREFIX:
+            continue
+        if all(flag.get(c, {}).get("landedAt") for c in crew if c in flag):
+            warnings.append(f"{m.get('name')} 未填 landDate，但乘组已全部有返回记录 —— 源站待补")
+
+    if swaps:
+        log(f"     ℹ 换乘返回 {len(swaps)} 例（按本人返回记录判定，不整组下调）：")
+        for s in swaps:
+            log(f"       - {s}")
     if warnings:
         log(f"     ⚠ 源数据自检发现 {len(warnings)} 处不一致：")
         for w in warnings:
@@ -495,7 +580,9 @@ def build(last_modified=""):
             "humanWithAvatar": sum(1 for r in records if r["human"] and r["avatar"]),
             "humanWithZh": sum(1 for r in records if r["human"] and r["nameZh"]),
             "inSpaceTotal": sum(1 for r in records if r["human"] and r["inSpace"]),
-            "landedCorrected": sum(1 for r in records if r["human"] and r.get("landedAt")),
+            "landedCorrected": sum(1 for r in records if r["human"] and not r["inSpace"]
+                                   and src_in.get(r["id"]) is True),
+            "crewSwaps": len(swaps),
             "warnings": warnings,
         },
         "dimensions": {

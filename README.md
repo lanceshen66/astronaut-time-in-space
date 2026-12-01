@@ -82,12 +82,12 @@ uninstall_daily_task.bat   :: 卸载
 
 ## 数据口径
 
-口径都写在 [`CONTEXT.md`](CONTEXT.md)（术语表）和 [`docs/adr/`](docs/adr/)（6 份决策记录）里，这里列关键几条——**看数之前先看这几条，否则容易误读**：
+口径都写在 [`CONTEXT.md`](CONTEXT.md)（术语表）和 [`docs/adr/`](docs/adr/)（8 份决策记录）里，这里列关键几条——**看数之前先看这几条，否则容易误读**：
 
 - **统计单位是人，不是任务。** 「累计生涯时长」= 该航天员全部任务在轨时长之和；跨多国籍、多任务只计一次，各国之和等于总人数。
 - **在轨者按当天实时累加。** `inSpace == true` 的人，时长从末次发射时刻算到今天，明天打开会更长——所以顶部「累计人天」每天都会变，这不是 bug。
 - **只统计人类。** 源数据 1139 条记录里有 341 条是狗、鼠、果蝇、机器人等，默认全部排除，只留 `speciesGroup == "human"` 的 798 条。
-- **在轨状态以任务着陆时间为准。** 源站乘员的 `inSpace` 标记会滞后（人已着陆仍标在轨），所以判据是任务表的 `landDate`：着陆时刻已过即判不在轨，并把这段驻留补进总时长。源站两处数据对不上时，快照角标会出现 ⚠，点开可看具体条目。见 [ADR-0007](docs/adr/0007-in-space-status-source.md)。
+- **在轨状态看「返回名单」，不看任务是否着陆。** 乘组会分乘不同飞船回来：神舟23 上去 3 人，返回名单只有 2 人 + 1 名换乘的，留守的朱杨柱仍在轨。所以判据是「本人是否在该任务的 `landingCrew` 里」；源站 `inSpace` 标记只作基线，出现硬证据时做双向校正。构建后由 `tools/verify_data.py` 硬校验，不通过就不发布。见 [ADR-0008](docs/adr/0008-in-space-by-landing-crew.md)（取代 ADR-0007）。
 - **筛选是「组内 OR、组间 AND」。** 国籍里勾美国+俄罗斯 = 美或俄；再勾飞船 = 且。
 - **国籍多值。** 38 人有双重国籍：筛选时任一国籍命中即可，分组统计取第一国籍 `primaryNation`，避免重复计数。
 - **站别是推定值。** 源数据没有空间站字段，只能按当前乘次的飞船推：神舟 → 中国空间站；联盟 / 龙飞船 → 国际空间站；其余归「其他/未定」。见 [ADR-0005](docs/adr/0005-station-inference.md)。
@@ -116,9 +116,10 @@ uninstall_daily_task.bat   :: 卸载
 │   ├── serve.py            # 本地服务 + /api/refresh 代理
 │   ├── fetch_avatars.py    # 头像批量下载
 │   ├── fetch_flags.py      # 国旗 SVG 下载
+│   ├── verify_data.py      # 构建后硬校验（人数/站别/航班一致性）
 │   └── refresh_silent.py   # 计划任务用的静默刷新入口
 ├── docs/
-│   ├── adr/                # 架构决策记录 0001–0006
+│   ├── adr/                # 架构决策记录 0001–0008
 │   └── preview.png
 ├── CONTEXT.md              # 领域术语表（先读这个再看代码）
 ├── update_data.bat         # 一键刷新
@@ -131,10 +132,11 @@ uninstall_daily_task.bat   :: 卸载
 - **头像来自第三方 CDN。** 原图托管在 Sanity，本机命令行直连会被重置，仓库里的头像是用无头 Chrome 批量取回落盘的。CDN 不可达时回退到「姓名首字 + 国籍色」的合成头像，不影响其余界面。见 [ADR-0006](docs/adr/0006-avatar-fallback.md)。
 - **`--build-only` 需要 `data/adb_raw.json`。** 它是本地缓存、不入库，克隆后先跑一次完整刷新才会生成。
 - **在线演示是只读的。** GitHub Pages 没有后端，页面会明确提示当前为快照模式。
+- **线上快照每天 09:00（北京时间）由 GitHub Actions 刷新一次。** 只在本机 `git pull` 之后才会看到同样的数字；两边对不上时，先看页面右上角的快照日期。
 
 ## 数据来源与版权
 
-- **航天员数据** 来自 Supercluster Astronaut Database（`https://supercluster-iadb.s3.us-east-2.amazonaws.com/adb_mobile.json`）。本仓库只是把它整理成可视化形态，**数据本身的版权归原权利人**，请勿商用或大规模再分发。
+- **航天员数据** 来自 Supercluster Astronaut Database（`https://supercluster-iadb.s3.us-east-2.amazonaws.com/adb_mobile.json`）。这份 JSON 就是 supercluster.com 前端自己加载的数据文件（bucket 名 `supercluster-iadb`，IADB = International Astronaut Database），不是第三方抓取，也不是镜像。核对方法：`curl -sI <上面的URL>` 看 `Last-Modified`，或在浏览器 DevTools → Network 里搜 `adb_mobile.json`。本仓库只是把它整理成可视化形态，**数据本身的版权归原权利人**，请勿商用或大规模再分发。
 - **航天员肖像** 原始托管于 Supercluster 的 Sanity CDN，版权归 NASA / 各航天机构及原摄影师。
 - **国旗** 来自 [flag-icons](https://github.com/lipis/flag-icons)（MIT）。
 - **ECharts** 采用 Apache-2.0。

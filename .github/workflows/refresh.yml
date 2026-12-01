@@ -29,6 +29,11 @@ jobs:
       - name: 下载并重建快照
         run: python tools/update_data.py
 
+      # 硬校验：人数、站别、航班一致性。失败则整个 workflow 终止，
+      # 有问题的快照不会被提交，Pages 也不会重建。
+      - name: 校验快照口径
+        run: python tools/verify_data.py
+
       - name: 判断数据是否真的变了
         id: diff
         run: |

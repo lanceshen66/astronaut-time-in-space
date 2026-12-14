@@ -1,9 +1,9 @@
 {
-  "snapshotDate": "2026-12-13",
-  "generatedAt": "2026-12-13T14:15:08+00:00",
+  "snapshotDate": "2026-12-14",
+  "generatedAt": "2026-12-14T15:23:40+00:00",
   "source": "https://supercluster-iadb.s3.us-east-2.amazonaws.com/adb_mobile.json",
-  "rawTotal": 1139,
-  "humanTotal": 798,
+  "rawTotal": 1140,
+  "humanTotal": 799,
   "missionTotal": 549,
   "humanWithAvatar": 798,
   "humanWithZh": 28,

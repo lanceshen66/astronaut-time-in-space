@@ -325,6 +325,9 @@ body{font-size:14px;line-height:1.5;overflow-x:hidden}
 .td-av{padding:5px 0!important}
 .td-av .av{margin:0 auto}
 .chart.short{height:230px}
+.chart.stack{height:440px}
+.stack-panel{padding-bottom:10px}
+.stack-note{font-size:10px;color:var(--txt3);font-family:var(--mono);line-height:1.6;padding:0 2px 4px}
 
 @media(max-width:1350px){
   .kpi-row{grid-template-columns:repeat(3,minmax(0,1fr))}

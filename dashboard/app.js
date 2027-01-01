@@ -24,7 +24,8 @@
     }
     return m;
   }
-  const liveDays = a => liveMinutes(a) / 1440;
+  let liveDays = a => liveMinutes(a) / 1440;
+  const RAW_LIVE_DAYS = liveDays;
 
   // 国旗：用本地 SVG（Windows 不带 emoji 旗字体，🇺🇸 会退化成 "US" 两个字母）
   const ISO = {
@@ -49,6 +50,109 @@
   const fmt = n => Math.round(n).toLocaleString('en-US');
   const fmt1 = n => n.toLocaleString('en-US', { maximumFractionDigits: 1 });
   const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+  /* ---------------- 乘次时长拆解（堆叠柱状图数据源） ----------------
+     参考「神舟任务堆叠柱状图」：把每位航天员的累计在轨天数拆到每一次乘次上。
+     优先级：任务起降时刻精算 → 同任务其他乘员反推 → 个人累计时长补足。
+     源站 totalMinutesInSpace 对部分新任务没更新（如神舟20/21 乘组为 0），
+     若按乘次精算出的总和更大，则以乘次之和为准，保证柱高与页面口径自洽。 */
+  const FLIGHT_MAX_DAYS = 1100; // 单次在轨最长约 438 天，超过视为源数据异常
+  const flightKey = f => f.en || f.zh || '?';
+  function exactFlightDays(f, a) {
+    if (!f.l) return null;
+    const l = Date.parse(f.l); if (isNaN(l)) return null;
+    if (f.x) {
+      const x = Date.parse(f.x);
+      if (!isNaN(x)) { const d = (x - l) / 86400000; if (d >= 0 && d <= FLIGHT_MAX_DAYS) return d; }
+    }
+    if (a.inSpace && a.currentFlight && f.l === a.currentFlight.l && f.zh === a.currentFlight.zh) {
+      const d = (NOW - l) / 86400000;
+      if (d >= 0 && d <= FLIGHT_MAX_DAYS) return d;
+    }
+    return null;
+  }
+  const MISSION_EST = new Map();   // 任务 → 反推的单次在轨天数（取中位数）
+  const SEG_CACHE = new Map();     // 航天员 id → 分段数组 [{zh,en,series,launch,t,d,est}]
+  const CAREER_DAYS = new Map();   // 航天员 id → 校准后的累计生涯天数
+  (function buildFlightModel() {
+    const samples = new Map();
+    const add = (k, d) => {
+      if (!(d > 0.01) || d > FLIGHT_MAX_DAYS) return;
+      let arr = samples.get(k); if (!arr) samples.set(k, arr = []);
+      arr.push(d);
+    };
+    HUMANS.forEach(a => (a.flights || []).forEach(f => {
+      const d = exactFlightDays(f, a);
+      if (d !== null && d > 0.01) add(flightKey(f), d);
+    }));
+    const rebuild = () => {
+      for (const [k, arr] of samples) {
+        const s = [...arr].sort((x, y) => x - y);
+        MISSION_EST.set(k, s[Math.floor((s.length - 1) / 2)]);
+      }
+    };
+    rebuild();
+    for (let iter = 0; iter < 6; iter++) {
+      let added = 0;
+      for (const a of HUMANS) {
+        const total = RAW_LIVE_DAYS(a);
+        let sum = 0; const unk = [];
+        for (const f of a.flights || []) {
+          const d = exactFlightDays(f, a);
+          if (d !== null) sum += d;
+          else if (MISSION_EST.has(flightKey(f))) sum += MISSION_EST.get(flightKey(f));
+          else unk.push(f);
+        }
+        if (unk.length === 1 && sum <= total + 0.5) {
+          const rem = total - sum;
+          if (rem > 0.05 && rem <= FLIGHT_MAX_DAYS) { add(flightKey(unk[0]), rem); added++; }
+        }
+      }
+      rebuild();
+      if (!added) break;
+    }
+    for (const a of HUMANS) {
+      const flights = a.flights || [];
+      const total = RAW_LIVE_DAYS(a);
+      const rows = flights.map(f => ({ f, key: flightKey(f), ex: exactFlightDays(f, a) }));
+      const exactSum = rows.reduce((s, r) => s + (r.ex || 0), 0);
+      const unk = rows.filter(r => r.ex === null);
+      const estSum = unk.reduce((s, r) => s + (MISSION_EST.get(r.key) || 0), 0);
+      const useEst = estSum > 0 && exactSum + estSum <= total * 1.02 + 0.5;
+      if (useEst) {
+        unk.forEach(r => { r.d = MISSION_EST.has(r.key) ? MISSION_EST.get(r.key) : null; });
+        const partial = rows.reduce((s, r) => s + (r.ex !== null ? r.ex : (r.d || 0)), 0);
+        const rest = total - partial;
+        if (rest > 0.05) {
+          const open = unk.filter(r => r.d === null);
+          if (open.length) open.forEach(r => { r.d = rest / open.length; });
+          else {
+            const base = unk.filter(r => r.d !== null), bs = base.reduce((s, r) => s + r.d, 0) || 1;
+            base.forEach(r => { r.d += rest * r.d / bs; });
+          }
+        }
+      } else if (exactSum > total + 1) {
+        // 源站累计时长偏旧：以已精算的乘次为准，未知乘次用同任务反推值补足
+        unk.forEach(r => { r.d = MISSION_EST.has(r.key) ? MISSION_EST.get(r.key) : 0; });
+      } else {
+        const rest = Math.max(0, total - exactSum);
+        unk.forEach(r => { r.d = unk.length ? rest / unk.length : 0; });
+      }
+      const segs = rows.map(r => ({
+        zh: r.f.zh || r.f.en || '未知任务',
+        en: r.f.en || r.f.zh || '',
+        series: r.f.s || r.f.c || '其他',
+        launch: r.f.l || '',
+        t: Date.parse(r.f.l) || 0,
+        d: Math.max(0, r.ex !== null ? r.ex : (r.d || 0)),
+        est: r.ex === null
+      })).filter(s => s.d > 0.02);
+      const segTotal = segs.reduce((s, x) => s + x.d, 0);
+      SEG_CACHE.set(a.id, segs);
+      CAREER_DAYS.set(a.id, Math.max(RAW_LIVE_DAYS(a), segTotal));
+    }
+  })();
+  liveDays = a => CAREER_DAYS.get(a.id) ?? RAW_LIVE_DAYS(a);
 
   /* ---------------- 姓名 / 头像 / 航班标签 ---------------- */
   // 头像三级回退：本地缓存 → 远程 CDN（Sanity 缩略图）→ 姓名首字 + 国籍色
@@ -356,12 +460,142 @@
     if (clock) clock.textContent = `实时 ${p(t.getHours())}:${p(t.getMinutes())}`;
   }
 
+  /* ---------------- 堆叠柱状图：累计在轨时长 × 任务 ---------------- */
+  // 配色沿用深空控制台的霓虹色系：按任务发射时间推进，从紫蓝 → 青绿 → 橙红过渡
+  const STACK_PALETTE = [
+    '#8f7dff','#5f8cff','#3ddbf0','#2ed9c3','#43e08f','#8ee55c','#c8e64d','#f2df4b','#ffc94d','#ffab45',
+    '#ff8a4c','#ff6b5c','#f0506e','#e64593','#d24cc8','#a55bf0','#7d7cf5','#5aa9f0','#3fc7d9','#46d39a',
+    '#7ad957','#b8d64f','#e8cf4a','#f8b84a','#f79552','#f2736a','#e25c8f','#bd67e0','#8f7be8','#6f9fe0'
+  ];
+  const SERIES_ZH = {
+    'Soyuz':'联盟号', 'STS':'航天飞机', 'Shenzhou':'神舟', 'Commercial Crew':'商业载人',
+    'Axiom':'Axiom', 'SpaceX':'SpaceX', 'New Shepard':'新谢泼德', 'Apollo':'阿波罗',
+    'Artemis':'阿尔忒弥斯', 'Vostok':'东方号', 'Voskhod':'上升号', 'Gemini':'双子座',
+    'Mercury':'水星计划', 'Orion':'猎户座', 'Starliner':'星际客机',
+    'SpaceShipOne':'太空船一号', 'SpaceShipTwo':'太空船二号', 'X-15':'X-15',
+    'Skylab':'天空实验室', 'Unity':'Unity', 'Virgin Galactic':'维珍银河'
+  };
+  const CN_DIGITS = ['零','一','二','三','四','五','六','七','八','九'];
+  function cnNum(n) {
+    if (n <= 10) return n === 10 ? '十' : CN_DIGITS[n];
+    if (n < 20) return '十' + CN_DIGITS[n - 10];
+    const t = Math.floor(n / 10), u = n % 10;
+    return CN_DIGITS[t] + '十' + (u ? CN_DIGITS[u] : '');
+  }
+  function prettyMission(zh, en) {
+    const s = String(zh || en || '未知任务').trim();
+    const m = s.match(/^神舟\s*(\d+)$/);
+    return m ? '神舟' + cnNum(+m[1]) + '号' : s;
+  }
+  const STACK_LIMIT = 36;
+  function stackSorted(rows) {
+    const byDays = (x, y) => liveDays(y) - liveDays(x);
+    let cmp;
+    switch (state.sort) {
+      case 'eva': cmp = (x, y) => ((y.evaCount || 0) - (x.evaCount || 0)) || ((y.evaHours || 0) - (x.evaHours || 0)) || byDays(x, y); break;
+      case 'missions': cmp = (x, y) => ((y.missionCount || 0) - (x.missionCount || 0)) || byDays(x, y); break;
+      case 'name': cmp = (x, y) => String(x.nameZh || x.name).localeCompare(String(y.nameZh || y.name), 'zh-CN') || byDays(x, y); break;
+      case 'year': cmp = (x, y) => ((x.firstYear || 9999) - (y.firstYear || 9999)) || byDays(x, y); break;
+      default: cmp = byDays;
+    }
+    return [...rows].sort(cmp);
+  }
+  function renderStack(rows) {
+    const id = 'c-stack', hint = document.getElementById('stack-hint');
+    if (!hint) return;
+    if (!rows.length) { hint.textContent = '—'; setOpt(id, emptyOpt()); return; }
+    const show = stackSorted(rows).slice(0, STACK_LIMIT);
+    const disp = a => a.nameZh || a.name;
+
+    // 展示集内任务种类 ≤ 24 时按「单次任务」着色（如神舟各号，和参考图一致）；
+    // 任务太多时（如全量 TOP 30）收敛为「任务系列」（联盟号 / 航天飞机 / 商业载人…），避免图例爆炸。
+    const labelSet = new Set();
+    show.forEach(a => (SEG_CACHE.get(a.id) || []).forEach(s => labelSet.add(s.en || s.zh)));
+    const mode = labelSet.size <= 24 ? 'mission' : 'series';
+
+    const groups = new Map();
+    show.forEach((a, i) => {
+      (SEG_CACHE.get(a.id) || []).forEach(s => {
+        const key = mode === 'mission' ? (s.en || s.zh) : s.series;
+        const label = mode === 'mission' ? prettyMission(s.zh, s.en) : (SERIES_ZH[s.series] || s.series);
+        let g = groups.get(key);
+        if (!g) { g = { key, label, t: s.t, vals: new Array(show.length).fill(0) }; groups.set(key, g); }
+        if (s.t < g.t) g.t = s.t;
+        g.vals[i] += s.d;
+      });
+    });
+    const glist = [...groups.values()].sort((x, y) => x.t - y.t || x.label.localeCompare(y.label));
+    if (!glist.length) { hint.textContent = '当前筛选下无乘次时长数据'; setOpt(id, emptyOpt('当前筛选下无乘次时长数据')); return; }
+    glist.forEach((g, i) => { g.color = STACK_PALETTE[i % STACK_PALETTE.length]; });
+    const colorOf = key => {
+      const g = groups.get(key);
+      return g ? g.color : TXT3;
+    };
+    const totals = show.map(a => (SEG_CACHE.get(a.id) || []).reduce((s, x) => s + x.d, 0));
+    const maxTotal = Math.max(1, ...totals);
+    const labelMin = maxTotal * 0.022;
+
+    const series = glist.map(g => ({
+      name: g.label, type: 'bar', stack: 'dur', barMaxWidth: 24,
+      data: g.vals.map(v => +v.toFixed(2)),
+      itemStyle: { color: g.color, borderColor: 'rgba(5,10,20,.45)', borderWidth: .6 },
+      label: { show: true, position: 'inside', color: '#f4fbff', fontSize: 9, fontWeight: 600,
+        textBorderColor: 'rgba(3,8,18,.72)', textBorderWidth: 2,
+        formatter: p => p.value >= labelMin ? fmt1(p.value) : '' }
+    }));
+    // 柱顶合计：用透明散点挂在堆叠顶端
+    series.push({
+      name: '__total', type: 'scatter', data: show.map((a, i) => [i, +totals[i].toFixed(2)]),
+      symbolSize: 1, itemStyle: { opacity: 0 }, silent: true, z: 8, animation: false, tooltip: { show: false },
+      label: { show: true, position: 'top', distance: 3, color: TXT, fontSize: 10,
+        fontFamily: 'monospace', fontWeight: 600, formatter: p => fmt1(p.value[1]) }
+    });
+
+    const sortName = { days: '累计时长', eva: 'EVA 次数', missions: '任务数', name: '姓名', year: '首飞年份' }[state.sort] || '累计时长';
+    hint.textContent = `TOP ${show.length}${rows.length > show.length ? ` / ${rows.length}` : ''} 位 · 按「${sortName}」排序 · ${mode === 'mission' ? '按任务着色' : '按任务系列着色'}`;
+
+    setOpt(id, {
+      animationDuration: 480,
+      color: glist.map(g => g.color),
+      legend: { type: 'scroll', top: 0, left: 0, right: 0, itemWidth: 10, itemHeight: 8, itemGap: 10,
+        textStyle: { color: TXT2, fontSize: 10 }, pageTextStyle: { color: TXT3, fontSize: 10 },
+        pageIconColor: CYAN, pageIconInactiveColor: TXT3, pageIconSize: 9,
+        data: glist.map(g => g.label), selectedMode: false },
+      grid: { left: 10, right: 20, top: 46, bottom: 6, containLabel: true },
+      tooltip: Object.assign({}, TOOLTIP, { trigger: 'axis', axisPointer: { type: 'shadow' }, formatter: ps => {
+        const p = ps.find(x => x.seriesType === 'bar') || ps.find(x => x.dataIndex != null);
+        if (!p) return '';
+        const a = show[p.dataIndex];
+        const segs = SEG_CACHE.get(a.id) || [];
+        const total = segs.reduce((s, x) => s + x.d, 0);
+        let h = `<div style="font-weight:700;margin-bottom:3px">${esc(disp(a))}` +
+          (a.nameZh ? ` <span style="color:${TXT3};font-weight:400">${esc(a.name)}</span>` : '') + `</div>`;
+        h += `<div style="margin-bottom:4px">累计 <b style="color:${CYAN}">${fmt1(total)}</b> 天 · ${a.missionCount} 次飞行</div>`;
+        segs.forEach(s => {
+          const c = colorOf(mode === 'mission' ? (s.en || s.zh) : s.series);
+          h += `<div style="display:flex;align-items:center;gap:6px;line-height:1.65">` +
+            `<i style="width:8px;height:8px;border-radius:2px;background:${c};display:inline-block;flex:none"></i>` +
+            `<span>${esc(prettyMission(s.zh, s.en))}</span>` +
+            `<span style="margin-left:auto;padding-left:16px;color:${TXT2};font-family:monospace">${s.est ? '≈ ' : ''}${fmt1(s.d)} 天</span></div>`;
+        });
+        if (segs.some(s => s.est)) h += `<div style="color:${TXT3};font-size:10px;margin-top:4px">≈ 该任务缺失着陆时刻，按同任务乘员或累计时长推算</div>`;
+        return h;
+      } }),
+      xAxis: axisCat(show.map(disp), { axisLabel: { color: TXT2, fontSize: 9.5, interval: 0, rotate: 46, width: 76, overflow: 'truncate' } }),
+      yAxis: axisX({ name: '累计在轨时间（天）', nameTextStyle: { color: TXT3, fontSize: 10 }, max: v => Math.ceil(v.max * 1.1) || 10 }),
+      series
+    });
+  }
+
   /* ---------------- 图表渲染 ---------------- */
   function renderCharts(rows) {
     const has = rows.length > 0;
 
     /* 01 TOP20 卡片榜（HTML 版，便于塞头像/国旗/任务标签） */
     renderRank(rows);
+
+    /* 01b 累计在轨 × 任务 堆叠柱状图（参考图形式，随筛选与排序下拉框变化） */
+    renderStack(rows);
 
     /* 02 时长分布直方图 */
     {
@@ -602,7 +836,7 @@
   /* ---------------- 名录表格 ---------------- */
   function renderTable(rows) {
     const key=state.tableSort, dir=state.tableDir;
-    const val=a=>key==='days'?liveDays(a):key==='nation'?a.nation:key==='firstYear'?(a.firstYear||0):(a[key]||0);
+    const val=a=>key==='days'?liveDays(a):key==='eva'?(a.evaCount||0):key==='missions'?(a.missionCount||0):key==='nation'?a.nation:key==='firstYear'?(a.firstYear||0):(a[key]||0);
     const sorted=[...rows].sort((x,y)=>{
       const A=val(x),B=val(y);
       return (typeof A==='string'?A.localeCompare(B):A-B)*dir;
@@ -738,7 +972,8 @@
       },180);
     });
     document.getElementById('sort-select').addEventListener('change',e=>{
-      state.sort=e.target.value;state.tableSort=e.target.value;state.tableLimit=30;renderTable(filtered());
+      state.sort=e.target.value;state.tableSort=e.target.value;state.tableLimit=30;
+      const rows=filtered();renderTable(rows);renderStack(rows);
     });
     document.querySelectorAll('#rank-metric button').forEach(b=>b.onclick=()=>{
       document.querySelectorAll('#rank-metric button').forEach(x=>x.classList.remove('on'));

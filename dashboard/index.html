@@ -137,6 +137,11 @@
           <div class="panel-t">累计在轨 TOP 20 <span class="panel-hint" id="rank-unit">单位：天</span></div>
           <div class="rank-list" id="rank-list"></div>
         </div>
+        <div class="panel glass stack-panel" style="margin-top:12px">
+          <div class="panel-t">航天员累计在轨时长 · 按任务堆叠 <span class="panel-hint" id="stack-hint">—</span></div>
+          <div class="chart stack" id="c-stack"></div>
+          <div class="stack-note" id="stack-note">柱高 = 累计生涯时长，每段 = 一次任务在轨天数；标注 “≈” 的任务缺失着陆时刻，按同任务乘员或个人累计时长推算。图表随筛选与排序下拉框联动。</div>
+        </div>
         <div class="panel glass" style="margin-top:12px">
           <div class="panel-t">在轨时长分布 <span class="panel-hint">按人数分箱</span></div>
           <div class="chart short" id="c-hist"></div>
